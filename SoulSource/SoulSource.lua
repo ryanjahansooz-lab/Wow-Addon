@@ -231,6 +231,10 @@ end
 -- Victim tracking (Drain Soul channel)
 -------------------------------------------------------------------------------
 
+local VICTIM_FIELDS = { "guid", "name", "level", "classification", "creatureType", "isPlayer", "class", "className", "race" }
+
+-- Everything we can read about a unit. In dungeons Forever hides the identity
+-- of non-player units while you're in combat, so name and friends may be nil.
 local function DescribeUnit(unit)
     if not SafeCall(UnitExists, unit) then return nil end
     local info = {
@@ -245,7 +249,53 @@ local function DescribeUnit(unit)
         info.className, info.class = SafeCall(UnitClass, unit)
         info.race = SafeCall(UnitRace, unit)
     end
-    if not info.name then return nil end
+    return info
+end
+
+local function FillMissing(info, from)
+    if not (info and from) then return end
+    for _, k in ipairs(VICTIM_FIELDS) do
+        if info[k] == nil then info[k] = from[k] end
+    end
+end
+
+-- Names we could read before combat hid them: the current target (until it
+-- changes) and every enemy nameplate that appeared while names were readable.
+local targetSerial = 0     -- bumped every time the target changes
+local knownTarget          -- { serial = targetSerial, info = info } while readable
+local plateInfo = {}       -- nameplate unit token -> info
+
+local function RememberTarget()
+    targetSerial = targetSerial + 1
+    local info = DescribeUnit("target")
+    knownTarget = (info and info.name) and { serial = targetSerial, info = info } or nil
+end
+
+local function RememberPlate(token)
+    token = Plain(token)
+    if not token then return end
+    local info = DescribeUnit(token)
+    plateInfo[token] = (info and info.name) and info or nil
+end
+
+local function ForgetPlate(token)
+    token = Plain(token)
+    if token then plateInfo[token] = nil end
+end
+
+-- Our target, with gaps filled from what we remembered about it.
+local function DescribeTarget()
+    local info = DescribeUnit("target")
+    if not info then return nil end
+    if not info.name and knownTarget and knownTarget.serial == targetSerial then
+        FillMissing(info, knownTarget.info)
+    end
+    if not info.name and C_NamePlate and C_NamePlate.GetNamePlateForUnit then
+        local plate = SafeCall(C_NamePlate.GetNamePlateForUnit, "target")
+        local token = plate and Plain(plate.namePlateUnitToken)
+        if token then FillMissing(info, plateInfo[token]) end
+    end
+    info.targetSerial = targetSerial
     return info
 end
 
@@ -255,21 +305,17 @@ local function OnChannelStart(spellID)
         name = SafeCall(UnitChannelInfo, "player")
     end
     if not IsDrainSoul(spellID, name) then return end
-    drain = { victim = DescribeUnit("target"), active = true }
+    drain = { victim = DescribeTarget(), active = true }
 end
 
 local function OnChannelStop()
     if not drain or not drain.active then return end
     drain.active = false
     drain.stoppedAt = GetTime()
-    -- Fill in anything we could not read when the channel started.
+    -- Still the same target: fill in anything we could not read at the start.
     local victim = drain.victim
-    local now = DescribeUnit("target")
-    if now and (not victim or (victim.guid and victim.guid == now.guid) or (not victim.guid and victim.name == now.name)) then
-        for k, v in pairs(now) do
-            if victim and victim[k] == nil then victim[k] = v end
-        end
-        drain.victim = victim or now
+    if victim and victim.targetSerial == targetSerial then
+        FillMissing(victim, DescribeTarget())
     end
 end
 
@@ -281,7 +327,7 @@ local function TakeVictim()
         victim = drain.victim or {}
         drain = nil
     elseif SafeCall(UnitIsDead, "target") then
-        victim = DescribeUnit("target") or {}
+        victim = DescribeTarget() or {}
     else
         return nil
     end
@@ -289,6 +335,39 @@ local function TakeVictim()
     victim.zone = SafeCall(GetRealZoneText)
     victim.subzone = SafeCall(GetSubZoneText)
     return victim
+end
+
+-- Souls whose name was hidden when the shard appeared. When combat ends the
+-- name becomes readable again; if we're still targeting the same (dead) mob,
+-- fill it in.
+local unnamed = {}         -- { rec = rec, serial = targetSerial at capture }
+
+local function WatchUnnamed(rec, victim)
+    if rec.name or not victim.targetSerial then return end
+    unnamed[#unnamed + 1] = { rec = rec, serial = victim.targetSerial }
+end
+
+local UpdateWindow -- defined below
+
+local function FillUnnamed()
+    if #unnamed == 0 then return end
+    local info = DescribeUnit("target")
+    for _, entry in ipairs(unnamed) do
+        if entry.serial == targetSerial and info and info.name then
+            local rec = entry.rec
+            for _, k in ipairs(VICTIM_FIELDS) do
+                if k ~= "guid" and rec[k] == nil then rec[k] = info[k] end
+            end
+            db.stats.byName["?"] = math.max(0, (db.stats.byName["?"] or 1) - 1)
+            if db.stats.byName["?"] == 0 then db.stats.byName["?"] = nil end
+            db.stats.byName[rec.name] = (db.stats.byName[rec.name] or 0) + 1
+            if db.announce then
+                Print(string.format("Soul %sbelongs to %s.", NumberTag(rec), ColoredName(rec)))
+            end
+        end
+    end
+    wipe(unnamed)
+    if UpdateWindow then UpdateWindow() end
 end
 
 -------------------------------------------------------------------------------
@@ -466,12 +545,16 @@ end
 local function AnnounceCapture(rec)
     AnnounceMilestone(rec)
     if not db.announce then return end
+    if not rec.name then
+        Print(string.format("Captured soul %sin %s. The game hides enemy names during combat here; " ..
+            "stay targeted on the corpse and SoulSource fills in the name when combat ends.",
+            NumberTag(rec), Location(rec)))
+        return
+    end
     local desc = Description(rec)
     Print(string.format("Captured soul %sof %s%s in %s.",
         NumberTag(rec), ColoredName(rec), desc ~= "" and (" (" .. desc .. ")") or "", Location(rec)))
 end
-
-local UpdateWindow -- defined below
 
 local firstScanDone = false
 
@@ -512,6 +595,7 @@ local function ScanBags()
         local rec
         if victim then
             rec = MakeRecord(victim)
+            WatchUnnamed(rec, victim)
             db.shardCount = db.shardCount + 1
             rec.number = db.shardCount
             db.stats.total = db.stats.total + 1
@@ -874,6 +958,7 @@ for _, event in ipairs({
     "ADDON_LOADED", "PLAYER_LOGIN", "PLAYER_ENTERING_WORLD", "PLAYER_REGEN_ENABLED",
     "BAG_UPDATE_DELAYED", "PLAYERBANKSLOTS_CHANGED", "BANKFRAME_OPENED", "BANKFRAME_CLOSED",
     "PLAYER_INTERACTION_MANAGER_FRAME_SHOW", "PLAYER_INTERACTION_MANAGER_FRAME_HIDE",
+    "PLAYER_TARGET_CHANGED", "NAME_PLATE_UNIT_ADDED", "NAME_PLATE_UNIT_REMOVED",
 }) do
     pcall(events.RegisterEvent, events, event)
 end
@@ -921,9 +1006,17 @@ events:SetScript("OnEvent", function(_, event, arg1, _, arg3)
         HookTooltips()
         inputHooked = HookPlayerInput()
         for _, init in ipairs(ns.loginHandlers) do init(db) end
+    elseif event == "PLAYER_TARGET_CHANGED" then
+        RememberTarget()
+    elseif event == "NAME_PLATE_UNIT_ADDED" then
+        RememberPlate(arg1)
+    elseif event == "NAME_PLATE_UNIT_REMOVED" then
+        ForgetPlate(arg1)
     elseif event == "PLAYER_REGEN_ENABLED" then
         if not inputHooked then inputHooked = HookPlayerInput() end
         ns.OnCombatEnded()
+        -- Give the client a moment to lift the combat restrictions.
+        C_Timer.After(1, FillUnnamed)
     elseif event == "PLAYER_ENTERING_WORLD" then
         if not bagsReady then C_Timer.After(2, FirstScan) end
     elseif event == "BANKFRAME_OPENED" then

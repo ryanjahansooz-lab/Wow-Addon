@@ -80,9 +80,15 @@ Check that the path ends in `AddOns/SoulSource/SoulSource.toc`, not `AddOns/Soul
   target at that moment. A new shard that shows up while you channel (or within
   3 seconds after) gets that soul. If Drain Soul wasn't involved but your target is
   dead, the shard gets your dead target's soul.
-- In some situations (for example during boss fights) Forever hides unit details
-  from addons. Shards made then still get a number and location, but the victim
-  shows as "an unknown victim".
+- In dungeons and raids Forever hides enemy names from addons while you're in
+  combat. SoulSource works around this:
+  - It remembers names while they're still readable: the mob you target before
+    the pull, and every enemy nameplate that appears as you approach a pack
+    (turn enemy nameplates on for this).
+  - If the name still wasn't known, it's filled in when combat ends, as long as
+    you're still targeting the corpse.
+  - Otherwise the shard still gets its number and location, and the victim shows
+    as "an unknown victim".
 - **Forever beta bug:** the beta client never loads addon saved data after a
   restart. To keep your shard count and settings, SoulSource also stores them in a
   character macro named **SoulSource**. Clicking it does nothing, but don't delete it.
