@@ -186,5 +186,79 @@ test("shard count and settings survive a restart via the macro", function()
     assert(SoulSourceCharDB.shardCount == 1 and SoulSourceCharDB.milestones == false)
 end)
 
+-- Forever dungeon: names hidden in combat, and the target is cleared the
+-- moment the mob dies. Only the kill message in chat still names it.
+local function dungeonKill(name, bag, slot, xpBefore)
+    M.inCombat, M.hiddenIdentity = true, true
+    M.units.target = { guid = "Creature-0-" .. name, name = name, level = 18, ctype = "Humanoid" }
+    M.fire("PLAYER_TARGET_CHANGED")
+    M.fire("UNIT_SPELLCAST_CHANNEL_START", "player", "drain", 1120)
+    M.now = M.now + 2
+    if xpBefore then
+        M.fire("CHAT_MSG_COMBAT_XP_GAIN", xpBefore)
+        M.now = M.now + 1.5
+    end
+    M.units.target = nil -- untargeted on death
+    M.fire("PLAYER_TARGET_CHANGED")
+    M.fire("UNIT_SPELLCAST_CHANNEL_STOP", "player", "drain", 1120)
+    M.fire("CHAT_MSG_COMBAT_XP_GAIN", name .. " dies, you gain 120 experience. (+12 group bonus)")
+    M.now = M.now + 0.3
+    M.bags[bag][slot] = M.SHARD
+    M.fire("BAG_UPDATE_DELAYED")
+    return db.shards[bag .. ":" .. slot]
+end
+
+test("dungeon: victim named from the kill message when the target is cleared on death", function()
+    fresh()
+    local rec = dungeonKill("Defias Miner", 0, 1)
+    assert(rec.name == "Defias Miner", tostring(rec.name))
+    assert(rec.number == 1)
+end)
+
+test("dungeon: with several kills, the one closest to Drain Soul ending wins", function()
+    fresh()
+    M.now = M.now + 1
+    -- an AoE kill a couple of seconds earlier, then the drained mob
+    local rec = dungeonKill("Defias Overseer", 0, 1, "Defias Digger dies, you gain 100 experience.")
+    assert(rec.name == "Defias Overseer", tostring(rec.name))
+end)
+
+test("dungeon: a kill message from long ago isn't used", function()
+    fresh()
+    M.fire("CHAT_MSG_COMBAT_XP_GAIN", "Old Mob dies, you gain 10 experience.")
+    M.now = M.now + 30
+    M.inCombat, M.hiddenIdentity = true, true
+    M.units.target = { guid = "x", name = "Hidden", level = 1 }
+    M.fire("PLAYER_TARGET_CHANGED")
+    M.fire("UNIT_SPELLCAST_CHANNEL_START", "player", "drain", 1120)
+    M.now = M.now + 1
+    M.units.target = nil
+    M.fire("PLAYER_TARGET_CHANGED")
+    M.fire("UNIT_SPELLCAST_CHANNEL_STOP", "player", "drain", 1120)
+    M.bags[0][1] = M.SHARD
+    M.fire("BAG_UPDATE_DELAYED")
+    assert(db.shards["0:1"].name == nil, tostring(db.shards["0:1"].name))
+end)
+
+test("dungeon: a hidden kill message leaves the victim unknown and /shards debug says why", function()
+    fresh()
+    M.inCombat, M.hiddenIdentity = true, true
+    M.units.target = { guid = "x", name = "Hidden", level = 1 }
+    M.fire("PLAYER_TARGET_CHANGED")
+    M.fire("UNIT_SPELLCAST_CHANNEL_START", "player", "drain", 1120)
+    M.now = M.now + 1
+    M.units.target = nil
+    M.fire("PLAYER_TARGET_CHANGED")
+    M.fire("UNIT_SPELLCAST_CHANNEL_STOP", "player", "drain", 1120)
+    M.fire("CHAT_MSG_COMBAT_XP_GAIN", M.SECRET)
+    M.bags[0][1] = M.SHARD
+    M.fire("BAG_UPDATE_DELAYED")
+    assert(db.shards["0:1"].name == nil)
+    M.chat = {}
+    SlashCmdList.SOULSOURCESHARDS("debug")
+    local text = table.concat(M.chat, "\n")
+    assert(text:find("hidden by the game: yes") and text:find("%(1 hidden by the game%)"), text)
+end)
+
 print(string.format("\n%d passed, %d failed", passed, failed))
 os.exit(failed == 0 and 0 or 1)

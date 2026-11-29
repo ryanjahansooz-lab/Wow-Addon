@@ -304,19 +304,102 @@ local function ForgetPlate(token)
 end
 
 -- Our target, with gaps filled from what we remembered about it.
+-- What happened while naming the latest soul, for /shards debug.
+local lastNaming = {}
+
 local function DescribeTarget()
     local info = DescribeUnit("target")
     if not info then return nil end
+    local hidden = not info.name
     if not info.name and knownTarget and knownTarget.serial == targetSerial then
         FillMissing(info, knownTarget.info)
+        if info.name then info.nameFrom = "target before combat" end
     end
+    local plateToken
     if not info.name and C_NamePlate and C_NamePlate.GetNamePlateForUnit then
         local plate = SafeCall(C_NamePlate.GetNamePlateForUnit, "target")
-        local token = plate and Plain(plate.namePlateUnitToken)
-        if token then FillMissing(info, plateInfo[token]) end
+        plateToken = plate and Plain(plate.namePlateUnitToken)
+        if plateToken then
+            FillMissing(info, plateInfo[plateToken])
+            if info.name then info.nameFrom = "nameplate" end
+        end
     end
     info.targetSerial = targetSerial
+    info.debug = {
+        hidden = hidden,
+        knownTarget = knownTarget ~= nil and knownTarget.serial == targetSerial,
+        plate = plateToken and (plateInfo[plateToken] and "remembered" or "not remembered") or "not found",
+    }
     return info
+end
+
+-- Kill messages in chat ("Defias Miner dies, you gain 120 experience.",
+-- "You have slain Defias Miner!") still name the mob when the game hides the
+-- unit itself. Patterns come from the client's own format strings, so they
+-- follow its language; English versions are a fallback.
+local deathPatterns = {}
+do
+    -- "%s dies, you gain %d experience." -> "^(.-) dies, you gain %d+ experience%."
+    -- The first %s (the victim) is captured; other values are skipped.
+    local function add(format)
+        if type(format) ~= "string" or not format:find("%s", 1, true) and not format:find("%1$s", 1, true) then
+            return
+        end
+        local second, first = format:find("%2$s", 1, true), format:find("%1$s", 1, true)
+        if second and (not first or second < first) then return end -- victim isn't the first value
+        local pattern = format:gsub("%%%d%$([sd])", "%%%1")
+        pattern = pattern:gsub("([%(%)%.%+%-%*%?%[%]%^%$])", "%%%1")
+        local count = 0
+        pattern = pattern:gsub("%%s", function()
+            count = count + 1
+            return count == 1 and "(.-)" or ".-"
+        end)
+        pattern = pattern:gsub("%%d", "%%d+")
+        deathPatterns[#deathPatterns + 1] = "^" .. pattern
+    end
+    for key, value in pairs(_G) do
+        if type(key) == "string" and key:find("^COMBATLOG_XPGAIN_") and type(value) == "string"
+            and value:find("^%%") then
+            add(value)
+        end
+    end
+    add(UNITDIESOTHER)
+    add(SELFKILLOTHER)
+    add("%s dies, you gain %d experience.")
+    add("%s dies.")
+    add("You have slain %s!")
+end
+
+local recentDeaths = {}    -- { at = GetTime(), name = name } from kill messages
+local deathMessages = { seen = 0, hidden = 0 }
+
+local function OnDeathMessage(msg)
+    msg = Plain(msg)
+    deathMessages.seen = deathMessages.seen + 1
+    if not msg then
+        deathMessages.hidden = deathMessages.hidden + 1
+        return
+    end
+    for _, pattern in ipairs(deathPatterns) do
+        local name = msg:match(pattern)
+        if name and name ~= "" then
+            local now = GetTime()
+            recentDeaths[#recentDeaths + 1] = { at = now, name = name }
+            while recentDeaths[1] and now - recentDeaths[1].at > 10 do table.remove(recentDeaths, 1) end
+            return
+        end
+    end
+end
+
+-- The kill message closest to `at` (within a few seconds), used up once taken.
+local function TakeDeathName(at)
+    local bestIndex, bestGap
+    for i, death in ipairs(recentDeaths) do
+        local gap = math.abs(death.at - at)
+        if gap <= DRAIN_GRACE and (not bestGap or gap < bestGap) then bestIndex, bestGap = i, gap end
+    end
+    if not bestIndex then return nil end
+    return table.remove(recentDeaths, bestIndex).name
 end
 
 local shardSpellNames = {}
@@ -383,15 +466,26 @@ end
 -- Whose soul is the shard that just appeared? nil when nothing suggests a
 -- Drain Soul kill (a shard from the mailbox or a trade, for example).
 local function TakeVictim()
-    local victim
+    local victim, drainStoppedAt
     if drain and (drain.active or GetTime() - (drain.stoppedAt or 0) <= DRAIN_GRACE) then
         victim = drain.victim or {}
+        drainStoppedAt = drain.stoppedAt
         drain = nil
     elseif SafeCall(UnitIsDead, "target") then
         victim = DescribeTarget() or {}
     else
         return nil
     end
+    local diedAt = drainStoppedAt or GetTime()
+    if not victim.name then
+        victim.name = TakeDeathName(diedAt)
+        if victim.name then victim.nameFrom = "kill message" end
+    end
+    lastNaming = victim.debug or {}
+    lastNaming.name = victim.name
+    lastNaming.nameFrom = victim.nameFrom or (victim.name and "target")
+    lastNaming.deathSeen, lastNaming.deathHidden = deathMessages.seen, deathMessages.hidden
+    victim.debug = nil
     victim.time = time()
     victim.zone = SafeCall(GetRealZoneText)
     victim.subzone = SafeCall(GetSubZoneText)
@@ -608,8 +702,8 @@ local function AnnounceCapture(rec)
     AnnounceMilestone(rec)
     if not db.announce then return end
     if not rec.name then
-        Print(string.format("Captured soul %sin %s. The game hides enemy names during combat here; " ..
-            "stay targeted on the corpse and SoulSource fills in the name when combat ends.",
+        Print(string.format("Captured soul %sin %s, but the game hid the victim's name. " ..
+            "If it comes back after combat SoulSource fills it in; /shards debug shows what was tried.",
             NumberTag(rec), Location(rec)))
         return
     end
@@ -940,6 +1034,20 @@ SlashCmdList.SOULSOURCESHARDS = function(msg)
         ns.ShowTutorial()
     elseif cmd == "list" then
         PrintList()
+    elseif cmd == "debug" then
+        local n = ns.LastNaming()
+        Print("how the latest soul was named:")
+        if not next(n) then
+            DEFAULT_CHAT_FRAME:AddMessage("  no soul captured since login")
+        else
+            local function yes(v) return v and "yes" or "no" end
+            DEFAULT_CHAT_FRAME:AddMessage("  name: " .. (n.name or "unknown") .. (n.nameFrom and (" (from " .. n.nameFrom .. ")") or ""))
+            DEFAULT_CHAT_FRAME:AddMessage("  target's name hidden by the game: " .. yes(n.hidden))
+            DEFAULT_CHAT_FRAME:AddMessage("  same target as before combat: " .. yes(n.knownTarget))
+            DEFAULT_CHAT_FRAME:AddMessage("  target's nameplate: " .. (n.plate or "not checked"))
+            DEFAULT_CHAT_FRAME:AddMessage(string.format("  kill messages seen this session: %d (%d hidden by the game)",
+                n.deathSeen or 0, n.deathHidden or 0))
+        end
     elseif cmd == "stats" then
         PrintStats()
     elseif cmd == "history" then
@@ -980,6 +1088,7 @@ SlashCmdList.SOULSOURCESHARDS = function(msg)
         DEFAULT_CHAT_FRAME:AddMessage("  /shards whisper - toggle whispering a stone's soul to whoever gets it")
         DEFAULT_CHAT_FRAME:AddMessage("  /shards lucky - toggle Nice / Very Nice / Dubs! shout-outs")
         DEFAULT_CHAT_FRAME:AddMessage("  /shards reset - clear statistics and history")
+        DEFAULT_CHAT_FRAME:AddMessage("  /shards debug - show how the latest soul was named")
     end
 end
 
@@ -998,6 +1107,7 @@ ns.OnCombatEnded = function() end  -- replaced by Persist.lua
 ns.MacroBackupActive = function() return false end -- replaced by Persist.lua
 ns.OnStoneCreated = function() end -- replaced by Stones.lua
 ns.Plain = Plain
+ns.LastNaming = function() return lastNaming end
 ns.SafeCall = SafeCall
 ns.Location = Location
 ns.ColoredName = ColoredName
@@ -1021,6 +1131,7 @@ for _, event in ipairs({
     "BAG_UPDATE_DELAYED", "PLAYERBANKSLOTS_CHANGED", "BANKFRAME_OPENED", "BANKFRAME_CLOSED",
     "PLAYER_INTERACTION_MANAGER_FRAME_SHOW", "PLAYER_INTERACTION_MANAGER_FRAME_HIDE",
     "PLAYER_TARGET_CHANGED", "NAME_PLATE_UNIT_ADDED", "NAME_PLATE_UNIT_REMOVED",
+    "CHAT_MSG_COMBAT_XP_GAIN", "CHAT_MSG_COMBAT_HOSTILE_DEATH",
 }) do
     pcall(events.RegisterEvent, events, event)
 end
@@ -1069,6 +1180,8 @@ events:SetScript("OnEvent", function(_, event, arg1, _, arg3)
         HookTooltips()
         inputHooked = HookPlayerInput()
         for _, init in ipairs(ns.loginHandlers) do init(db) end
+    elseif event == "CHAT_MSG_COMBAT_XP_GAIN" or event == "CHAT_MSG_COMBAT_HOSTILE_DEATH" then
+        OnDeathMessage(arg1)
     elseif event == "PLAYER_TARGET_CHANGED" then
         RememberTarget()
     elseif event == "NAME_PLATE_UNIT_ADDED" then

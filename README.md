@@ -65,6 +65,7 @@ in the game.
 | `/shards whisper` | Turn the Healthstone/Soulstone whisper on or off (when off, only you see it) |
 | `/shards lucky` | Turn the Nice / Very Nice / Dubs! messages on or off |
 | `/shards reset` | Clear stats and history (shard numbering keeps going) |
+| `/shards debug` | Show how the latest soul was named (useful if a victim shows as unknown) |
 
 ### Install
 Copy the `SoulSource` folder into your game's AddOns folder, then restart the game or `/reload`:
@@ -81,14 +82,18 @@ Check that the path ends in `AddOns/SoulSource/SoulSource.toc`, not `AddOns/Soul
   3 seconds after) gets that soul. If Drain Soul wasn't involved but your target is
   dead, the shard gets your dead target's soul.
 - In dungeons and raids Forever hides enemy names from addons while you're in
-  combat. SoulSource works around this:
-  - It remembers names while they're still readable: the mob you target before
-    the pull, and every enemy nameplate that appears as you approach a pack
-    (turn enemy nameplates on for this).
-  - If the name still wasn't known, it's filled in when combat ends, as long as
-    you're still targeting the corpse.
-  - Otherwise the shard still gets its number and location, and the victim shows
-    as "an unknown victim".
+  combat, and clears your target when a mob dies. SoulSource names the victim
+  from whichever of these works, in order:
+  1. the mob you targeted before combat, if you're still on it;
+  2. its nameplate, if that appeared while names were readable (turn enemy
+     nameplates on for this);
+  3. the kill message in chat ("Defias Miner dies, you gain 120 experience.")
+     closest to the moment Drain Soul ended;
+  4. after combat, the corpse, if it's still your target.
+
+  If none of them works the shard still gets its number and location, and the
+  victim shows as "an unknown victim". `/shards debug` shows what was tried for
+  the latest soul.
 - **Forever beta bug:** the beta client never loads addon saved data after a
   restart. To keep your shard count and settings, SoulSource also stores them in a
   character macro named **SoulSource**. Clicking it does nothing, but don't delete it.
