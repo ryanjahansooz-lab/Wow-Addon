@@ -24,7 +24,27 @@ local SHARD_NAME_FALLBACK = "Soul Shard"
 local DRAIN_SOUL_SPELL_IDS = { 1120, 8288, 8289, 11675, 198590 }
 local DRAIN_SOUL_NAME_FALLBACK = "Drain Soul"
 local DRAIN_GRACE = 3     -- seconds after Drain Soul stops that a new shard still belongs to its target
-local CONSUME_WINDOW = 3  -- seconds between a spell cast and a shard vanishing for it to count as consumed
+local CONSUME_BEFORE = 3  -- a shard-using cast may finish this many seconds before its shard vanishes...
+local CONSUME_AFTER = 1   -- ...or this many seconds after (events can arrive in either order)
+
+-- Spells that use up a Soul Shard. Matched by name (ranks like "(Major)" are
+-- ignored), with the names also looked up from these spell IDs so other
+-- languages work. Anything else, like Corruption or Shadow Bolt, is never
+-- credited with a shard.
+local SHARD_SPELLS = {
+    { name = "Summon Voidwalker", id = 697 },
+    { name = "Summon Succubus", id = 712 },
+    { name = "Summon Incubus" },
+    { name = "Summon Felhunter", id = 691 },
+    { name = "Summon Felguard", id = 30146 },
+    { name = "Create Healthstone", id = 6201 },
+    { name = "Create Soulstone", id = 693 },
+    { name = "Create Spellstone", id = 2362 },
+    { name = "Create Firestone", id = 6366 },
+    { name = "Shadowburn", id = 17877 },
+    { name = "Soul Fire", id = 6353 },
+    { name = "Ritual of Summoning", id = 698 },
+}
 local HISTORY_MAX = 100
 
 local CHAT_PREFIX = "|cff9482c9SoulSource|r: "
@@ -45,7 +65,7 @@ local db                 -- SoulSourceCharDB
 local drain              -- { victim = info, active = bool, stoppedAt = GetTime() } for our latest Drain Soul
 local bankOpen = false
 local bagsReady = false
-local lastCast           -- { at = GetTime(), name = spell name } for the player's latest successful cast
+local recentCasts = {}   -- { at = GetTime(), name = spell name } for our recent shard-using casts
 local chatQueue = {}     -- { msg, chatType, target } waiting until the game lets us send them
 
 -------------------------------------------------------------------------------
@@ -299,6 +319,47 @@ local function DescribeTarget()
     return info
 end
 
+local shardSpellNames = {}
+for _, spell in ipairs(SHARD_SPELLS) do
+    shardSpellNames[spell.name] = true
+    local localized = spell.id and SafeCall(GetSpellName, spell.id)
+    if localized then shardSpellNames[(localized:gsub("%s*%(.-%)$", ""))] = true end
+end
+
+-- The spell's name if it uses up a shard, nil otherwise.
+local function ShardSpellName(spellID)
+    spellID = Plain(spellID)
+    local name = spellID and SafeCall(GetSpellName, spellID)
+    if not name then return nil end
+    local base = name:gsub("%s*%(.-%)$", "")
+    return shardSpellNames[base] and name or nil
+end
+
+local function RememberShardCast(spellID)
+    local name = ShardSpellName(spellID)
+    if not name then return end
+    local now = GetTime()
+    recentCasts[#recentCasts + 1] = { at = now, name = name }
+    -- Keep only what could still be matched to a vanishing shard.
+    while recentCasts[1] and now - recentCasts[1].at > CONSUME_BEFORE + CONSUME_AFTER + 1 do
+        table.remove(recentCasts, 1)
+    end
+end
+
+-- The shard-using cast closest in time to a shard vanishing at goneAt, which
+-- is then spent so one cast never accounts for two shards.
+local function TakeShardCast(goneAt)
+    local best, bestIndex, bestGap
+    for i, cast in ipairs(recentCasts) do
+        local gap = cast.at - goneAt
+        if gap >= -CONSUME_BEFORE and gap <= CONSUME_AFTER and (not bestGap or math.abs(gap) < bestGap) then
+            best, bestIndex, bestGap = cast, i, math.abs(gap)
+        end
+    end
+    if bestIndex then table.remove(recentCasts, bestIndex) end
+    return best
+end
+
 local function OnChannelStart(spellID)
     local name
     if not Plain(spellID) then
@@ -492,16 +553,17 @@ local function MarkUsed(rec, spellName)
     end
 end
 
--- A shard that vanishes right before or after one of our casts was consumed by
--- it; otherwise it was deleted, sold or traded and is dropped quietly. The cast
--- event can arrive just after the bag update, so decide a moment later.
+-- A shard that vanishes right before or after one of our shard-using casts was
+-- consumed by it; otherwise it was deleted, sold or traded and is dropped
+-- quietly. The cast event can arrive just after the bag update, so decide a
+-- moment later.
 -- Shards turned into a Healthstone or Soulstone aren't announced now: the stone
 -- carries the soul and Stones.lua tells whoever receives it.
 local function OnShardGone(rec)
     local goneAt = GetTime()
-    C_Timer.After(0.5, function()
-        local cast = lastCast
-        if cast and math.abs(cast.at - goneAt) <= CONSUME_WINDOW then
+    C_Timer.After(CONSUME_AFTER + 0.1, function()
+        local cast = TakeShardCast(goneAt)
+        if cast then
             if not rec.unknown then MarkUsed(rec, cast.name) end
             local stone = StoneKind(cast.name)
             if stone then
@@ -980,12 +1042,13 @@ events:SetScript("OnEvent", function(_, event, arg1, _, arg3)
     if event == "UNIT_SPELLCAST_CHANNEL_START" then
         if arg1 == "player" then OnChannelStart(arg3) end
     elseif event == "UNIT_SPELLCAST_CHANNEL_STOP" then
-        if arg1 == "player" then OnChannelStop() end
-    elseif event == "UNIT_SPELLCAST_SUCCEEDED" then
         if arg1 == "player" then
-            local id = Plain(arg3)
-            lastCast = { at = GetTime(), name = (id and SafeCall(GetSpellName, id)) or "a spell" }
+            OnChannelStop()
+            -- Ritual of Summoning is channeled; its shard goes when the channel ends.
+            RememberShardCast(arg3)
         end
+    elseif event == "UNIT_SPELLCAST_SUCCEEDED" then
+        if arg1 == "player" then RememberShardCast(arg3) end
     elseif event == "ADDON_LOADED" and arg1 == ADDON_NAME then
         ns.hadSavedVariables = SoulSourceCharDB ~= nil
         SoulSourceCharDB = SoulSourceCharDB or {}

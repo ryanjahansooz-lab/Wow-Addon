@@ -103,3 +103,9 @@ Check that the path ends in `AddOns/SoulSource/SoulSource.toc`, not `AddOns/Soul
   press a key or click, so the message goes out on your next key press or
   click (usually right away). Inside instances it goes out immediately.
 - Numbering starts when you install SoulSource; shards from before that have no number.
+
+### Tests
+The `tests/` folder runs SoulSource against a mock WoW: Forever client (it is not
+part of the addon; don't copy it into AddOns). From the repository root:
+
+    lua5.1 tests/run.lua
